@@ -17,6 +17,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 # Core dependencies via vcpkg & Qt6
 find_package(nlohmann_json CONFIG REQUIRED)
+find_package(unofficial-sqlite3 CONFIG REQUIRED)
 find_package(Qt6 COMPONENTS Core Gui Widgets Network REQUIRED)
 
 # OBS Studio 33.0.1 SDK (headers + ABI-matched import libs)
@@ -28,6 +29,8 @@ include(ObsSdk)
 add_library(obs_pro_replay_core STATIC
     src/core/master-clock.hpp
     src/core/master-clock.cpp
+    src/core/session-store.hpp
+    src/core/session-store.cpp
     src/core/replay-engine.hpp
     src/core/replay-engine.cpp
     src/ingest/source-tap.hpp
@@ -40,8 +43,12 @@ add_library(obs_pro_replay_core STATIC
     src/playback/lazy-decoder.cpp
     src/playback/channel-player.hpp
     src/playback/channel-player.cpp
+    src/playback/audio-processor.hpp
+    src/playback/audio-processor.cpp
     src/automation/clip-exporter.hpp
     src/automation/clip-exporter.cpp
+    src/automation/stinger-director.hpp
+    src/automation/stinger-director.cpp
 )
 
 target_include_directories(obs_pro_replay_core
@@ -52,6 +59,8 @@ target_include_directories(obs_pro_replay_core
 target_link_libraries(obs_pro_replay_core
     PUBLIC
         nlohmann_json::nlohmann_json
+    PRIVATE
+        unofficial::sqlite3::sqlite3
 )
 
 if(MSVC)
@@ -107,12 +116,15 @@ if(OBS_PRO_REPLAY_BUILD_TESTS)
 
     add_executable(obs_pro_replay_tests
         tests/test-master-clock.cpp
+        tests/test-session-store.cpp
         tests/test-replay-engine.cpp
         tests/test-source-tap.cpp
         tests/test-encoder-profile.cpp
         tests/test-chunk-writer.cpp
         tests/test-channel-player.cpp
         tests/test-clip-exporter.cpp
+        tests/test-stinger-director.cpp
+        tests/test-audio-processor.cpp
     )
 
     target_link_libraries(obs_pro_replay_tests

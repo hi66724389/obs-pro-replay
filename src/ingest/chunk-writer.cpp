@@ -1,5 +1,7 @@
 #include "ingest/chunk-writer.hpp"
 
+#include "core/session-store.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -166,10 +168,109 @@ std::optional<ChunkMetadata> ChunkIndex::evict_oldest_chunk() {
     const ChunkMetadata evicted = chunks_.front();
     chunks_.pop_front();
 
-    while (!entries_.empty() && entries_.front().chunk_id == evicted.chunk_id) {
-        entries_.pop_front();
-    }
+    std::erase_if(entries_, [&](const FrameIndexEntry &e) {
+        return e.chunk_id == evicted.chunk_id;
+    });
     return evicted;
+}
+
+std::optional<ChunkMetadata> ChunkIndex::evict_oldest_unpinned_chunk(uint64_t exclude_chunk_id) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (auto it = chunks_.begin(); it != chunks_.end(); ++it) {
+        if (exclude_chunk_id != 0 && it->chunk_id == exclude_chunk_id) {
+            continue;
+        }
+        if (it->pinned || it->ref_count > 0) {
+            continue;
+        }
+        const ChunkMetadata evicted = *it;
+        chunks_.erase(it);
+        std::erase_if(entries_, [&](const FrameIndexEntry &e) {
+            return e.chunk_id == evicted.chunk_id;
+        });
+        return evicted;
+    }
+    return std::nullopt;
+}
+
+bool ChunkIndex::set_chunk_ref_count(uint64_t chunk_id, uint32_t ref_count) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (auto &chunk : chunks_) {
+        if (chunk.chunk_id == chunk_id) {
+            chunk.ref_count = ref_count;
+            chunk.pinned = (ref_count > 0);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChunkIndex::pin_chunk(uint64_t chunk_id) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (auto &chunk : chunks_) {
+        if (chunk.chunk_id == chunk_id) {
+            ++chunk.ref_count;
+            chunk.pinned = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChunkIndex::unpin_chunk(uint64_t chunk_id) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (auto &chunk : chunks_) {
+        if (chunk.chunk_id == chunk_id) {
+            if (chunk.ref_count > 0) {
+                --chunk.ref_count;
+            }
+            chunk.pinned = (chunk.ref_count > 0);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChunkIndex::is_chunk_pinned(uint64_t chunk_id) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (const auto &chunk : chunks_) {
+        if (chunk.chunk_id == chunk_id) {
+            return chunk.pinned || chunk.ref_count > 0;
+        }
+    }
+    return false;
+}
+
+uint32_t ChunkIndex::chunk_ref_count(uint64_t chunk_id) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (const auto &chunk : chunks_) {
+        if (chunk.chunk_id == chunk_id) {
+            return chunk.ref_count;
+        }
+    }
+    return 0;
+}
+
+size_t ChunkIndex::pinned_chunk_count() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    size_t count = 0;
+    for (const auto &chunk : chunks_) {
+        if (chunk.pinned || chunk.ref_count > 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+size_t ChunkIndex::unpinned_chunk_count() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    size_t count = 0;
+    for (const auto &chunk : chunks_) {
+        if (!chunk.pinned && chunk.ref_count == 0) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 void ChunkIndex::clear() {
@@ -915,13 +1016,17 @@ void ChunkWriter::open_new_chunk(int64_t start_pts_ns) {
     meta.first_frame_seq = next_frame_seq_;
     meta.last_frame_seq = next_frame_seq_;
     index_->register_chunk(meta);
+    sync_chunk_to_store(current_chunk_id_);
 
     enforce_ring_bounds();
 }
 
 void ChunkWriter::close_current_file() {
-    if (has_open_chunk_ && config_.persist_index && !current_index_path_.empty()) {
-        index_->save_chunk_index_json(current_chunk_id_, current_index_path_);
+    if (has_open_chunk_) {
+        if (config_.persist_index && !current_index_path_.empty()) {
+            index_->save_chunk_index_json(current_chunk_id_, current_index_path_);
+        }
+        sync_chunk_to_store(current_chunk_id_);
     }
     if (current_stream_.is_open()) {
         current_stream_.flush();
@@ -929,13 +1034,54 @@ void ChunkWriter::close_current_file() {
     }
 }
 
-void ChunkWriter::enforce_ring_bounds() {
-    while (index_->active_chunk_count() > config_.max_ring_chunks) {
-        const auto evicted = index_->evict_oldest_chunk();
+void ChunkWriter::sync_chunk_to_store(uint64_t chunk_id) {
+    if (session_store_ == nullptr || !session_store_->is_open() || session_id_.empty() || chunk_id == 0) {
+        return;
+    }
+    if (const auto meta = index_->get_chunk(chunk_id)) {
+        session_store_->upsert_chunk(session_id_, *meta);
+    }
+}
+
+void ChunkWriter::attach_session_store(SessionStore *store, std::string session_id) {
+    session_store_ = store;
+    session_id_ = std::move(session_id);
+    if (session_store_ != nullptr && session_store_->is_open() && !session_id_.empty()) {
+        session_store_->attach_chunk_index(config_.camera_id, index_);
+        for (const auto &meta : index_->chunks_snapshot()) {
+            session_store_->upsert_chunk(session_id_, meta);
+        }
+    }
+}
+
+size_t ChunkWriter::reclaim_unpinned_chunks() {
+    return enforce_ring_bounds();
+}
+
+size_t ChunkWriter::enforce_ring_bounds() {
+    size_t evicted_now = 0;
+
+    // Refresh pin flags from SessionStore (if attached) before deciding eviction eligibility.
+    if (session_store_ != nullptr && session_store_->is_open() && !session_id_.empty()) {
+        for (const auto &meta : index_->chunks_snapshot()) {
+            const uint32_t refs = session_store_->chunk_ref_count(session_id_, meta.camera_id, meta.chunk_id);
+            if (refs != meta.ref_count) {
+                index_->set_chunk_ref_count(meta.chunk_id, refs);
+            }
+        }
+    }
+
+    while (index_->unpinned_chunk_count() > config_.max_ring_chunks) {
+        const auto evicted = index_->evict_oldest_unpinned_chunk(
+            has_open_chunk_ ? current_chunk_id_ : 0ULL);
         if (!evicted) {
             break;
         }
         ++evicted_chunk_count_;
+        ++evicted_now;
+        if (session_store_ != nullptr && session_store_->is_open() && !session_id_.empty()) {
+            session_store_->mark_chunk_evicted(session_id_, evicted->camera_id, evicted->chunk_id);
+        }
         if (config_.write_to_disk && !evicted->file_path.empty()) {
             std::error_code ec;
             std::filesystem::remove(evicted->file_path, ec);
@@ -945,6 +1091,7 @@ void ChunkWriter::enforce_ring_bounds() {
             std::filesystem::remove(evicted->index_file_path, ec);
         }
     }
+    return evicted_now;
 }
 
 FrameIndexEntry ChunkWriter::write_packet(const EncodedPacket &packet) {
@@ -1007,6 +1154,10 @@ FrameIndexEntry ChunkWriter::write_packet(const EncodedPacket &packet) {
         entry.frame_seq,
         current_chunk_frames_,
         current_chunk_keyframes_);
+
+    if (packet.is_keyframe || current_chunk_frames_ == 1) {
+        sync_chunk_to_store(current_chunk_id_);
+    }
 
     return entry;
 }
