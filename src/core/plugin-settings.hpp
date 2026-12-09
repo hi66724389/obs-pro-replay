@@ -80,6 +80,24 @@ struct StorageRingSettings {
     uint32_t estimated_total_bitrate_mbps = 64;
 };
 
+struct OscHidSettings {
+    bool osc_enabled = true;
+    std::string osc_listen_address = "0.0.0.0";
+    uint16_t osc_port = 18422;
+    uint32_t coalesce_interval_ms = 20;
+    bool hid_shuttle_enabled = true;
+
+    [[nodiscard]] bool validate(std::string *error_out = nullptr) const {
+        if (osc_enabled && osc_port < 1024) {
+            if (error_out) {
+                *error_out = "OSC UDP port must be between 1024 and 65535";
+            }
+            return false;
+        }
+        return true;
+    }
+};
+
 struct PluginSettings {
     std::vector<CameraBindingConfig> cameras;
     std::string audio_source_name;
@@ -88,6 +106,7 @@ struct PluginSettings {
     StorageRingSettings storage{};
     StingerConfig stinger{};
     NetworkApiSettings network{};
+    OscHidSettings osc_hid{};
 
     [[nodiscard]] static PluginSettings make_default();
     [[nodiscard]] nlohmann::json to_json() const;

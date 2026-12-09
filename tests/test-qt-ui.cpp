@@ -203,9 +203,11 @@ TEST(QtUiHeadlessTest, SettingsDialogTabsLanPinValidationAndApplySignal) {
     EXPECT_FALSE(dlg.apply_settings());
     EXPECT_EQ(applied_count, 0);
 
-    // Valid 4-digit PIN + camera sync offset + Mode B custom hardware succeeds and emits settingsApplied
+    // Valid 4-digit PIN + camera sync offset + Mode B custom hardware + OSC settings succeeds and emits settingsApplied
     dlg.set_pin_code(QStringLiteral("2468"));
     dlg.set_listen_port(9123);
+    dlg.set_osc_enabled(true);
+    dlg.set_osc_port(18422);
     dlg.set_camera_sync_offset(2, -120);
     dlg.set_encoder_mode(EncoderProfileMode::CustomHardware);
 
@@ -215,6 +217,8 @@ TEST(QtUiHeadlessTest, SettingsDialogTabsLanPinValidationAndApplySignal) {
     EXPECT_TRUE(applied_settings.network.allow_lan_access);
     EXPECT_EQ(applied_settings.network.pin_code, "2468");
     EXPECT_EQ(applied_settings.network.port, 9123u);
+    EXPECT_TRUE(applied_settings.osc_hid.osc_enabled);
+    EXPECT_EQ(applied_settings.osc_hid.osc_port, 18422u);
     EXPECT_EQ(applied_settings.encoder.mode, EncoderProfileMode::CustomHardware);
     ASSERT_GE(applied_settings.cameras.size(), 2u);
     EXPECT_EQ(applied_settings.cameras[1].sync_offset_ms, -120);

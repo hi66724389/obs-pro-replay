@@ -416,6 +416,32 @@ QWidget *SettingsDialog::build_network_api_tab() {
     form->addRow(QStringLiteral("WebSocket Telemetry Rate:"), ws_tick_hz_spin_);
 
     layout->addWidget(net_group);
+
+    auto *osc_group = new QGroupBox(QStringLiteral("OSC & USB HID Shuttle Control"), page);
+    auto *osc_form = new QFormLayout(osc_group);
+
+    osc_enabled_check_ = new QCheckBox(
+        QStringLiteral("Enable UDP OSC Listener (/replay/{A|B}/speed, jog, shuttle, /replay/mark/quick)"),
+        osc_group);
+    osc_form->addRow(osc_enabled_check_);
+
+    osc_port_spin_ = new QSpinBox(osc_group);
+    osc_port_spin_->setRange(1024, 65535);
+    osc_port_spin_->setValue(18422);
+    osc_form->addRow(QStringLiteral("OSC UDP Port:"), osc_port_spin_);
+
+    coalesce_interval_spin_ = new QSpinBox(osc_group);
+    coalesce_interval_spin_->setRange(5, 250);
+    coalesce_interval_spin_->setValue(20);
+    coalesce_interval_spin_->setSuffix(QStringLiteral(" ms"));
+    osc_form->addRow(QStringLiteral("Jog / T-Bar Coalesce Window:"), coalesce_interval_spin_);
+
+    hid_shuttle_check_ = new QCheckBox(
+        QStringLiteral("Enable USB HID ShuttlePRO Bridge (Jog / Shuttle / Programmable Buttons)"),
+        osc_group);
+    osc_form->addRow(hid_shuttle_check_);
+
+    layout->addWidget(osc_group);
     layout->addStretch();
     return page;
 }
@@ -500,13 +526,18 @@ void SettingsDialog::load_settings(const PluginSettings &settings) {
     bgm_replaces_check_->setChecked(settings.audio.bgm_replaces_cam_audio);
     fade_ms_spin_->setValue(settings.audio.fade_duration_ms);
 
-    // Tab 4: Network & API
+    // Tab 4: Network & API + OSC/HID
     listen_ip_edit_->setText(QString::fromStdString(settings.network.listen_address));
     port_spin_->setValue(static_cast<int>(settings.network.port));
     lan_access_check_->setChecked(settings.network.allow_lan_access);
     pin_code_edit_->setText(QString::fromStdString(settings.network.pin_code));
     auth_token_edit_->setText(QString::fromStdString(settings.network.auth_token));
     ws_tick_hz_spin_->setValue(static_cast<int>(std::clamp(settings.network.ws_tick_hz, 10u, 30u)));
+
+    osc_enabled_check_->setChecked(settings.osc_hid.osc_enabled);
+    osc_port_spin_->setValue(static_cast<int>(std::clamp<uint16_t>(settings.osc_hid.osc_port, 1024u, 65535u)));
+    coalesce_interval_spin_->setValue(static_cast<int>(std::clamp(settings.osc_hid.coalesce_interval_ms, 5u, 250u)));
+    hid_shuttle_check_->setChecked(settings.osc_hid.hid_shuttle_enabled);
 
     on_encoder_mode_changed();
     update_network_validation_banner();
@@ -580,6 +611,11 @@ PluginSettings SettingsDialog::collect_settings() const {
     s.network.auth_token = auth_token_edit_->text().trimmed().toStdString();
     s.network.ws_tick_hz = static_cast<uint32_t>(ws_tick_hz_spin_->value());
 
+    s.osc_hid.osc_enabled = osc_enabled_check_->isChecked();
+    s.osc_hid.osc_port = static_cast<uint16_t>(osc_port_spin_->value());
+    s.osc_hid.coalesce_interval_ms = static_cast<uint32_t>(coalesce_interval_spin_->value());
+    s.osc_hid.hid_shuttle_enabled = hid_shuttle_check_->isChecked();
+
     return s;
 }
 
@@ -587,6 +623,12 @@ bool SettingsDialog::validate_settings(QString *error_out) const {
     const PluginSettings s = collect_settings();
     std::string err;
     if (!s.network.validate(&err)) {
+        if (error_out != nullptr) {
+            *error_out = QString::fromStdString(err);
+        }
+        return false;
+    }
+    if (!s.osc_hid.validate(&err)) {
         if (error_out != nullptr) {
             *error_out = QString::fromStdString(err);
         }
@@ -627,6 +669,14 @@ void SettingsDialog::set_pin_code(const QString &pin) {
 
 void SettingsDialog::set_listen_port(uint16_t port) {
     port_spin_->setValue(static_cast<int>(port));
+}
+
+void SettingsDialog::set_osc_enabled(bool enabled) {
+    osc_enabled_check_->setChecked(enabled);
+}
+
+void SettingsDialog::set_osc_port(uint16_t port) {
+    osc_port_spin_->setValue(static_cast<int>(port));
 }
 
 void SettingsDialog::set_camera_sync_offset(uint32_t camera_id, int32_t offset_ms) {

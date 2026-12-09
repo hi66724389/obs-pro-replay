@@ -1,0 +1,25 @@
+{
+  "id": "obs-pro-replay",
+  "name": "OBS Pro Replay",
+  "shortname": "obs-pro-replay",
+  "description": "Broadcast-grade multi-camera replay controller for OBS Studio (obs-pro-replay)",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "git+https://github.com/hi66724389/obs-pro-replay.git",
+  "bugs": "https://github.com/hi66724389/obs-pro-replay/issues",
+  "maintainers": [
+    {
+      "name": "obs-pro-replay maintainers"
+    }
+  ],
+  "runtime": {
+    "type": "node22",
+    "api": "nodejs-ipc",
+    "apiVersion": "2.2.2",
+    "entrypoint": "../dist/main.js"
+  },
+  "legacyIds": [],
+  "manufacturer": "OBS Pro Replay",
+  "products": ["OBS Pro Replay"],
+  "keywords": ["OBS", "Replay", "Instant Replay", "Broadcast", "Multi-Cam", "Tally"]
+}

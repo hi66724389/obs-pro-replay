@@ -428,6 +428,7 @@ MarkResult ReplayEngine::mark_out(
     }
 
     trigger_thumbnail_async(created);
+    notify_event_created(created);
 
     return MarkResult{
         .ok = true,
@@ -533,6 +534,7 @@ MarkResult ReplayEngine::quick_mark(
     }
 
     trigger_thumbnail_async(created);
+    notify_event_created(created);
 
     return MarkResult{
         .ok = true,
@@ -987,6 +989,25 @@ void ReplayEngine::add_state_listener(StateListener listener) {
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
     listeners_.push_back(std::move(listener));
+}
+
+void ReplayEngine::add_event_created_listener(EventCreatedListener listener) {
+    if (!listener) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    event_created_listeners_.push_back(std::move(listener));
+}
+
+void ReplayEngine::notify_event_created(const ReplayEventRecord &event) {
+    std::vector<EventCreatedListener> listeners_copy;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        listeners_copy = event_created_listeners_;
+    }
+    for (const auto &listener : listeners_copy) {
+        listener(event);
+    }
 }
 
 void ReplayEngine::set_command_handler(CommandHandler handler) {

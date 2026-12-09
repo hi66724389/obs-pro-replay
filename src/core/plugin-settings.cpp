@@ -164,6 +164,14 @@ nlohmann::json PluginSettings::to_json() const {
              {"ws_tick_hz", network.ws_tick_hz},
              {"web_ui_root", network.web_ui_root},
          }},
+        {"osc_hid",
+         {
+             {"osc_enabled", osc_hid.osc_enabled},
+             {"osc_listen_address", osc_hid.osc_listen_address},
+             {"osc_port", osc_hid.osc_port},
+             {"coalesce_interval_ms", osc_hid.coalesce_interval_ms},
+             {"hid_shuttle_enabled", osc_hid.hid_shuttle_enabled},
+         }},
     };
 }
 
@@ -277,6 +285,15 @@ PluginSettings PluginSettings::from_json(const nlohmann::json &j) {
         s.network.auth_token = n.value("auth_token", std::string{});
         s.network.ws_tick_hz = std::clamp(n.value("ws_tick_hz", 20u), 10u, 30u);
         s.network.web_ui_root = n.value("web_ui_root", std::string{});
+    }
+
+    if (j.contains("osc_hid") && j["osc_hid"].is_object()) {
+        const auto &oh = j["osc_hid"];
+        s.osc_hid.osc_enabled = oh.value("osc_enabled", true);
+        s.osc_hid.osc_listen_address = oh.value("osc_listen_address", std::string{"0.0.0.0"});
+        s.osc_hid.osc_port = static_cast<uint16_t>(std::clamp(oh.value("osc_port", 18422), 1024, 65535));
+        s.osc_hid.coalesce_interval_ms = std::clamp(oh.value("coalesce_interval_ms", 20u), 5u, 250u);
+        s.osc_hid.hid_shuttle_enabled = oh.value("hid_shuttle_enabled", true);
     }
 
     return s;

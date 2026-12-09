@@ -155,14 +155,27 @@ enum class CommandType {
 
 struct RollbackPayload {
     double seconds = 5.0;
+    /// 0 = Channel A, 1 = Channel B
+    uint32_t channel_index = 0;
+    bool from_live_edge = true;
+    bool auto_play = true;
 };
 
 struct FrameStepPayload {
     int64_t delta = 1;
+    /// 0 = Channel A, 1 = Channel B
+    uint32_t channel_index = 0;
 };
 
 struct SetSpeedPayload {
     double speed = 1.0;
+    /// 0 = Channel A, 1 = Channel B
+    uint32_t channel_index = 0;
+};
+
+struct ChannelPayload {
+    /// 0 = Channel A, 1 = Channel B
+    uint32_t channel_index = 0;
 };
 
 struct SwitchAnglePayload {
@@ -239,6 +252,7 @@ using CommandPayload = std::variant<
     RollbackPayload,
     FrameStepPayload,
     SetSpeedPayload,
+    ChannelPayload,
     SwitchAnglePayload,
     SetLinkedModePayload,
     SetSyncOffsetPayload,
@@ -272,6 +286,7 @@ public:
     static constexpr int64_t kDefaultMinEventDurationNs = 500'000'000LL; // 0.5 seconds
 
     using StateListener = std::function<void(EngineState previous, EngineState current)>;
+    using EventCreatedListener = std::function<void(const ReplayEventRecord &event)>;
     using CommandHandler = std::function<CommandResult(const EngineCommand &, EngineState current_state)>;
     using ReturnToLiveCallback = std::function<void(const std::string &target_live_scene)>;
 
@@ -392,6 +407,9 @@ public:
     /// Register a callback invoked after every valid state transition.
     void add_state_listener(StateListener listener);
 
+    /// Register a callback invoked whenever Mark Out or Quick Mark creates a new event.
+    void add_event_created_listener(EventCreatedListener listener);
+
     /// Register an optional handler for playback/custom commands (Rollback, FrameStep, SwitchAngle, etc.).
     void set_command_handler(CommandHandler handler);
 
@@ -444,11 +462,13 @@ private:
     [[nodiscard]] ChannelPlayer *channel_player_locked(ReplayChannel channel) const noexcept;
     void cue_current_playlist_segment_locked();
     void trigger_thumbnail_async(const ReplayEventRecord &event);
+    void notify_event_created(const ReplayEventRecord &event);
 
     mutable std::mutex state_mutex_;
     EngineState state_ = EngineState::Idle;
     std::map<uint32_t, CameraBindingConfig> cameras_;
     std::vector<StateListener> listeners_;
+    std::vector<EventCreatedListener> event_created_listeners_;
     CommandHandler command_handler_;
 
     SessionStore *session_store_ = nullptr;

@@ -1,0 +1,23 @@
+{
+  "name": "companion-module-obs-pro-replay",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Bitfocus Companion module for OBS Pro Replay (multi-camera broadcast replay plugin for OBS Studio)",
+  "main": "dist/main.js",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@companion-module/base": "^2.2.2",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
