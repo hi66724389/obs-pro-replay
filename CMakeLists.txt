@@ -78,6 +78,8 @@ add_library(obs_pro_replay_core STATIC
     src/automation/clip-exporter.cpp
     src/automation/stinger-director.hpp
     src/automation/stinger-director.cpp
+    src/control/obs-hotkeys.hpp
+    src/control/obs-hotkeys.cpp
 )
 
 target_include_directories(obs_pro_replay_core
@@ -105,6 +107,8 @@ endif()
 add_library(obs_pro_replay_control_ui STATIC
     src/control/api-server.hpp
     src/control/api-server.cpp
+    src/control/osc-hid-bridge.hpp
+    src/control/osc-hid-bridge.cpp
     src/ui/replay-dock.hpp
     src/ui/replay-dock.cpp
     src/ui/settings-dialog.hpp
@@ -198,6 +202,7 @@ if(OBS_PRO_REPLAY_BUILD_TESTS)
         tests/test-clip-exporter.cpp
         tests/test-stinger-director.cpp
         tests/test-audio-processor.cpp
+        tests/test-obs-hotkeys-vendor.cpp
     )
 
     target_link_libraries(obs_pro_replay_tests
@@ -218,6 +223,7 @@ if(OBS_PRO_REPLAY_BUILD_TESTS)
         tests/qt-test-main.cpp
         tests/test-api-server.cpp
         tests/test-qt-ui.cpp
+        tests/test-osc-hid-bridge.cpp
         ${OBS_PRO_REPLAY_WEB_UI_QRC}
     )
 

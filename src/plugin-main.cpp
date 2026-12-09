@@ -1,6 +1,8 @@
 #include "automation/clip-exporter.hpp"
 #include "automation/stinger-director.hpp"
 #include "control/api-server.hpp"
+#include "control/obs-hotkeys.hpp"
+#include "control/osc-hid-bridge.hpp"
 #include "core/master-clock.hpp"
 #include "core/plugin-settings.hpp"
 #include "core/replay-engine.hpp"
@@ -18,9 +20,12 @@
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
+#include <callback/calldata.h>
+#include <callback/proc.h>
 #include <util/base.h>
 #include <util/config-file.h>
 
+#include <QMetaObject>
 #include <QPointer>
 #include <QString>
 #include <QWidget>
@@ -31,7 +36,10 @@
 #include <filesystem>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-pro-replay", "en-US")
@@ -177,6 +185,242 @@ obs_pro_replay::SettingsDialogOptions collect_obs_dialog_options() {
     return opts;
 }
 
+class ObsFrontendHotkeyRegistrar final : public obs_pro_replay::IObsHotkeyRegistrar {
+public:
+    uint64_t register_hotkey(
+        const std::string &name,
+        const std::string &description,
+        obs_pro_replay::HotkeyTriggerCallback callback) override {
+        auto slot = std::make_unique<HotkeySlot>();
+        slot->name = name;
+        slot->callback = std::move(callback);
+
+        const obs_hotkey_id id = obs_hotkey_register_frontend(
+            name.c_str(),
+            description.c_str(),
+            &ObsFrontendHotkeyRegistrar::on_obs_hotkey,
+            slot.get());
+        slot->id = id;
+        const uint64_t handle = static_cast<uint64_t>(id);
+        slots_[handle] = std::move(slot);
+        return handle;
+    }
+
+    void unregister_hotkey(uint64_t handle) override {
+        const auto it = slots_.find(handle);
+        if (it == slots_.end()) {
+            return;
+        }
+        if (it->second->id != OBS_INVALID_HOTKEY_ID) {
+            obs_hotkey_unregister(it->second->id);
+        }
+        slots_.erase(it);
+    }
+
+    void save_all(obs_data_t *save_data) const {
+        if (save_data == nullptr) {
+            return;
+        }
+        obs_data_t *hk_obj = obs_data_create();
+        for (const auto &[handle, slot] : slots_) {
+            if (slot->id == OBS_INVALID_HOTKEY_ID) {
+                continue;
+            }
+            obs_data_array_t *arr = obs_hotkey_save(slot->id);
+            if (arr != nullptr) {
+                obs_data_set_array(hk_obj, slot->name.c_str(), arr);
+                obs_data_array_release(arr);
+            }
+        }
+        obs_data_set_obj(save_data, "obs_pro_replay_hotkeys", hk_obj);
+        obs_data_release(hk_obj);
+    }
+
+    void load_all(obs_data_t *save_data) {
+        if (save_data == nullptr) {
+            return;
+        }
+        obs_data_t *hk_obj = obs_data_get_obj(save_data, "obs_pro_replay_hotkeys");
+        if (hk_obj == nullptr) {
+            return;
+        }
+        for (const auto &[handle, slot] : slots_) {
+            if (slot->id == OBS_INVALID_HOTKEY_ID) {
+                continue;
+            }
+            obs_data_array_t *arr = obs_data_get_array(hk_obj, slot->name.c_str());
+            if (arr != nullptr) {
+                obs_hotkey_load(slot->id, arr);
+                obs_data_array_release(arr);
+            }
+        }
+        obs_data_release(hk_obj);
+    }
+
+private:
+    struct HotkeySlot {
+        obs_hotkey_id id = OBS_INVALID_HOTKEY_ID;
+        std::string name;
+        obs_pro_replay::HotkeyTriggerCallback callback;
+    };
+
+    static void on_obs_hotkey(void *data, obs_hotkey_id /*id*/, obs_hotkey_t * /*hotkey*/, bool pressed) {
+        if (!pressed || data == nullptr) {
+            return;
+        }
+        auto *slot = static_cast<HotkeySlot *>(data);
+        if (slot->callback) {
+            slot->callback();
+        }
+    }
+
+    std::unordered_map<uint64_t, std::unique_ptr<HotkeySlot>> slots_;
+};
+
+/// Safe optional runtime bridge to obs-websocket 5.x via libobs global proc_handler.
+/// Zero link-time dependency on obs-websocket.dll or obs-websocket-api.h.
+class ObsProcHandlerWebsocketBridge final : public obs_pro_replay::IObsWebsocketBridge {
+public:
+    bool is_available() const override {
+        return resolve_proc_handler() != nullptr;
+    }
+
+    bool register_vendor(const std::string &vendor_name) override {
+        proc_handler_t *ph = resolve_proc_handler();
+        if (ph == nullptr) {
+            return false;
+        }
+        calldata_t cd{};
+        calldata_init(&cd);
+        calldata_set_string(&cd, "name", vendor_name.c_str());
+        const bool called = proc_handler_call(ph, "vendor_register", &cd);
+        void *v = called ? calldata_ptr(&cd, "vendor") : nullptr;
+        calldata_free(&cd);
+        if (v == nullptr) {
+            return false;
+        }
+        vendor_handle_ = v;
+        vendor_name_ = vendor_name;
+        return true;
+    }
+
+    bool register_request(const std::string &request_type, obs_pro_replay::VendorRequestHandler handler) override {
+        proc_handler_t *ph = resolve_proc_handler();
+        if (ph == nullptr || vendor_handle_ == nullptr) {
+            return false;
+        }
+        auto slot = std::make_unique<RequestSlot>();
+        slot->request_type = request_type;
+        slot->handler = std::move(handler);
+        slot->obs_cb.callback = &ObsProcHandlerWebsocketBridge::on_vendor_request;
+        slot->obs_cb.priv_data = slot.get();
+
+        calldata_t cd{};
+        calldata_init(&cd);
+        calldata_set_ptr(&cd, "vendor", vendor_handle_);
+        calldata_set_string(&cd, "type", request_type.c_str());
+        calldata_set_ptr(&cd, "callback", &slot->obs_cb);
+        const bool ok = proc_handler_call(ph, "vendor_request_register", &cd);
+        calldata_free(&cd);
+        if (!ok) {
+            return false;
+        }
+        request_slots_.push_back(std::move(slot));
+        return true;
+    }
+
+    void unregister_all() override {
+        proc_handler_t *ph = resolve_proc_handler();
+        if (ph != nullptr && vendor_handle_ != nullptr) {
+            for (const auto &slot : request_slots_) {
+                calldata_t cd{};
+                calldata_init(&cd);
+                calldata_set_ptr(&cd, "vendor", vendor_handle_);
+                calldata_set_string(&cd, "type", slot->request_type.c_str());
+                (void)proc_handler_call(ph, "vendor_request_unregister", &cd);
+                calldata_free(&cd);
+            }
+        }
+        request_slots_.clear();
+        vendor_handle_ = nullptr;
+    }
+
+    bool emit_event(const std::string &event_type, const nlohmann::json &event_data) override {
+        proc_handler_t *ph = resolve_proc_handler();
+        if (ph == nullptr || vendor_handle_ == nullptr) {
+            return false;
+        }
+        const std::string dumped = event_data.dump();
+        obs_data_t *obs_payload = obs_data_create_from_json(dumped.c_str());
+        if (obs_payload == nullptr) {
+            obs_payload = obs_data_create();
+        }
+        calldata_t cd{};
+        calldata_init(&cd);
+        calldata_set_ptr(&cd, "vendor", vendor_handle_);
+        calldata_set_string(&cd, "type", event_type.c_str());
+        calldata_set_ptr(&cd, "data", obs_payload);
+        const bool ok = proc_handler_call(ph, "vendor_event_emit", &cd);
+        calldata_free(&cd);
+        obs_data_release(obs_payload);
+        return ok;
+    }
+
+private:
+    struct ObsWsCallbackAbi {
+        void (*callback)(obs_data_t *request_data, obs_data_t *response_data, void *priv_data);
+        void *priv_data;
+    };
+
+    struct RequestSlot {
+        std::string request_type;
+        obs_pro_replay::VendorRequestHandler handler;
+        ObsWsCallbackAbi obs_cb{};
+    };
+
+    static proc_handler_t *resolve_proc_handler() {
+        proc_handler_t *global_ph = obs_get_proc_handler();
+        if (global_ph == nullptr) {
+            return nullptr;
+        }
+        calldata_t cd{};
+        calldata_init(&cd);
+        const bool called = proc_handler_call(global_ph, "obs_websocket_api_get_ph", &cd);
+        auto *ws_ph = called ? static_cast<proc_handler_t *>(calldata_ptr(&cd, "ph")) : nullptr;
+        calldata_free(&cd);
+        return ws_ph;
+    }
+
+    static void on_vendor_request(obs_data_t *request_data, obs_data_t *response_data, void *priv_data) {
+        if (priv_data == nullptr) {
+            return;
+        }
+        auto *slot = static_cast<RequestSlot *>(priv_data);
+        nlohmann::json req_json = nlohmann::json::object();
+        if (request_data != nullptr) {
+            if (const char *raw = obs_data_get_json(request_data); raw != nullptr) {
+                auto parsed = nlohmann::json::parse(raw, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) {
+                    req_json = std::move(parsed);
+                }
+            }
+        }
+
+        const nlohmann::json resp_json = slot->handler ? slot->handler(req_json) : nlohmann::json{{"ok", false}};
+        if (response_data != nullptr) {
+            const std::string dumped = resp_json.dump();
+            if (obs_data_t *parsed_resp = obs_data_create_from_json(dumped.c_str()); parsed_resp != nullptr) {
+                obs_data_apply(response_data, parsed_resp);
+                obs_data_release(parsed_resp);
+            }
+        }
+    }
+
+    void *vendor_handle_ = nullptr;
+    std::string vendor_name_;
+    std::vector<std::unique_ptr<RequestSlot>> request_slots_;
+};
+
 struct PluginState {
     obs_pro_replay::PluginSettings settings = obs_pro_replay::PluginSettings::make_default();
     std::filesystem::path settings_path;
@@ -192,6 +436,10 @@ struct PluginState {
     obs_pro_replay::AudioProcessor audio_processor;
     obs_pro_replay::ClipExporter clip_exporter;
     obs_pro_replay::ApiServer api_server;
+    ObsFrontendHotkeyRegistrar obs_hotkey_registrar;
+    ObsProcHandlerWebsocketBridge obs_ws_bridge;
+    obs_pro_replay::ObsHotkeysAndVendor hotkeys_vendor;
+    obs_pro_replay::OscHidBridge osc_hid_bridge;
     QPointer<obs_pro_replay::ReplayDock> dock;
     bool dock_registered = false;
     bool had_unclean_shutdown = false;
@@ -232,62 +480,49 @@ struct PluginState {
             trigger_obs_scene_and_transition({}, target_live_scene);
         });
 
-        engine.set_command_handler(
-            [this](const obs_pro_replay::EngineCommand &cmd, obs_pro_replay::EngineState current) {
-                using namespace obs_pro_replay;
-                switch (cmd.type) {
-                case CommandType::Rollback: {
-                    const auto *p = std::get_if<RollbackPayload>(&cmd.payload);
-                    const double sec = p ? p->seconds : 5.0;
-                    const auto res = dual_controller.rollback(ReplayChannel::A, sec, true, true);
-                    return CommandResult{.ok = res.has_value(), .state = current, .message = "Rollback executed"};
-                }
-                case CommandType::FrameStep: {
-                    const auto *p = std::get_if<FrameStepPayload>(&cmd.payload);
-                    const int64_t delta = p ? p->delta : 1;
-                    const auto res = dual_controller.step_frame(ReplayChannel::A, delta);
-                    return CommandResult{.ok = res.has_value(), .state = current, .message = "FrameStep executed"};
-                }
-                case CommandType::SetSpeed: {
-                    const auto *p = std::get_if<SetSpeedPayload>(&cmd.payload);
-                    const double speed = p ? p->speed : 1.0;
-                    const double applied = dual_controller.set_speed(ReplayChannel::A, speed);
-                    audio_processor.update_playback(player_a.active_camera_id(), applied);
-                    return CommandResult{.ok = true, .state = current, .message = "SetSpeed executed"};
-                }
-                case CommandType::Play: {
-                    const bool ok = dual_controller.play(ReplayChannel::A);
-                    return CommandResult{.ok = ok, .state = current, .message = "Play executed"};
-                }
-                case CommandType::Pause: {
-                    dual_controller.pause(ReplayChannel::A);
-                    return CommandResult{.ok = true, .state = current, .message = "Pause executed"};
-                }
-                case CommandType::SwitchAngle: {
-                    const auto *p = std::get_if<SwitchAnglePayload>(&cmd.payload);
-                    if (p == nullptr) {
-                        return CommandResult{.ok = false, .state = current, .message = "Missing SwitchAnglePayload"};
-                    }
-                    const ReplayChannel ch = (p->channel_index == 1) ? ReplayChannel::B : ReplayChannel::A;
-                    dual_controller.switch_angle(ch, p->camera_id);
-                    if (ch == ReplayChannel::A) {
-                        audio_processor.update_playback(p->camera_id, player_a.speed());
-                    }
-                    return CommandResult{
-                        .ok = true,
-                        .state = current,
-                        .message = std::format("Switched {} to CAM{}", replay_channel_name(ch), p->camera_id),
-                    };
-                }
-                case CommandType::SetLinkedMode: {
-                    const auto *p = std::get_if<SetLinkedModePayload>(&cmd.payload);
-                    dual_controller.set_linked_mode(p && p->linked);
-                    return CommandResult{.ok = true, .state = current, .message = "SetLinkedMode executed"};
-                }
-                default:
-                    return CommandResult{.ok = true, .state = current, .message = "Handled"};
-                }
-            });
+        obs_pro_replay::ControlContext ctrl_ctx{};
+        ctrl_ctx.clock = &master_clock;
+        ctrl_ctx.engine = &engine;
+        ctrl_ctx.session_store = &session_store;
+        ctrl_ctx.dual_controller = &dual_controller;
+        ctrl_ctx.player_a = &player_a;
+        ctrl_ctx.player_b = &player_b;
+        ctrl_ctx.stinger_director = &stinger_director;
+        ctrl_ctx.audio_processor = &audio_processor;
+        ctrl_ctx.clip_exporter = &clip_exporter;
+        for (size_t i = 0; i < obs_pro_replay::kMaxCameraCount; ++i) {
+            ctrl_ctx.camera_indices[i] = &camera_indices[i];
+        }
+        ctrl_ctx.session_id = active_session_id;
+        ctrl_ctx.on_state_changed = [this]() {
+            if (dock) {
+                QPointer<obs_pro_replay::ReplayDock> target = dock;
+                QMetaObject::invokeMethod(
+                    target,
+                    [target]() {
+                        if (target) {
+                            target->refresh_all();
+                        }
+                    },
+                    Qt::QueuedConnection);
+            }
+        };
+        ctrl_ctx.on_events_changed = [this]() {
+            if (dock) {
+                QPointer<obs_pro_replay::ReplayDock> target = dock;
+                QMetaObject::invokeMethod(
+                    target,
+                    [target]() {
+                        if (target) {
+                            target->refresh_all();
+                        }
+                    },
+                    Qt::QueuedConnection);
+            }
+        };
+        hotkeys_vendor.set_context(std::move(ctrl_ctx), /*attach_engine_hooks=*/true);
+        osc_hid_bridge.set_engine(&engine);
+        osc_hid_bridge.set_hotkey_controller(&hotkeys_vendor);
     }
 
     obs_pro_replay::ApiTelemetrySnapshot collect_telemetry() const {
@@ -334,6 +569,7 @@ struct PluginState {
             auto ctx = api_server.context();
             ctx.session_id = active_session_id;
             api_server.set_context(std::move(ctx));
+            hotkeys_vendor.set_session_id(active_session_id);
             had_unclean_shutdown = false;
             blog(LOG_INFO,
                  "[obs-pro-replay] Recovered session '%s' (%zu events, %zu chunks)",
@@ -378,6 +614,19 @@ struct PluginState {
                 }
             } else {
                 blog(LOG_WARNING, "[obs-pro-replay] Failed to start API server: %s", err.toUtf8().constData());
+            }
+
+            QString osc_err;
+            if (osc_hid_bridge.start(settings.osc_hid, &osc_err)) {
+                if (osc_hid_bridge.is_osc_listening()) {
+                    blog(LOG_INFO,
+                         "[obs-pro-replay] UDP OSC listener bound on port %u (coalesce=%u ms, hid=%s)",
+                         osc_hid_bridge.bound_osc_port(),
+                         settings.osc_hid.coalesce_interval_ms,
+                         settings.osc_hid.hid_shuttle_enabled ? "ON" : "OFF");
+                }
+            } else {
+                blog(LOG_WARNING, "[obs-pro-replay] Failed to start OSC/HID bridge: %s", osc_err.toUtf8().constData());
             }
         }
     }
@@ -462,7 +711,21 @@ void cleanup_frontend_ui() {
         g_plugin->dock_registered = false;
         g_plugin->dock.clear();
     }
+    g_plugin->osc_hid_bridge.stop();
+    g_plugin->hotkeys_vendor.unregister_websocket_vendor();
+    g_plugin->hotkeys_vendor.unregister_hotkeys();
     g_plugin->api_server.stop();
+}
+
+void on_frontend_save(obs_data_t *save_data, bool saving, void * /*private_data*/) {
+    if (!g_plugin) {
+        return;
+    }
+    if (saving) {
+        g_plugin->obs_hotkey_registrar.save_all(save_data);
+    } else {
+        g_plugin->obs_hotkey_registrar.load_all(save_data);
+    }
 }
 
 void on_frontend_event(enum obs_frontend_event event, void * /*private_data*/) {
@@ -470,6 +733,14 @@ void on_frontend_event(enum obs_frontend_event event, void * /*private_data*/) {
         return;
     }
     if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING || event == OBS_FRONTEND_EVENT_PROFILE_CHANGED) {
+        if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING && !g_plugin->hotkeys_vendor.is_websocket_vendor_registered()) {
+            if (g_plugin->hotkeys_vendor.register_websocket_vendor(&g_plugin->obs_ws_bridge)) {
+                blog(LOG_INFO,
+                     "[obs-pro-replay] Registered obs-websocket Vendor '%s' (%zu requests)",
+                     obs_pro_replay::kObsWebsocketVendorName,
+                     obs_pro_replay::ObsHotkeysAndVendor::all_vendor_requests().size());
+            }
+        }
         config_t *profile_cfg = obs_frontend_get_profile_config();
         const auto snap = snapshot_from_obs_profile(profile_cfg);
         const auto resolved = obs_pro_replay::EncoderProfileResolver::resolve_mode_a(snap);
@@ -502,7 +773,7 @@ const char *obs_module_name(void) {
 }
 
 const char *obs_module_description(void) {
-    return "Broadcast-grade multi-camera replay engine for OBS Studio (Phase 4 Qt6 Dock, Settings, Embedded HTTP/WS API & Web UI)";
+    return "Broadcast-grade multi-camera replay engine for OBS Studio (Phase 5 Complete Control Ecosystem: Hotkeys, obs-websocket Vendor API, OSC/HID Shuttle & Companion)";
 }
 
 bool obs_module_load(void) {
@@ -618,23 +889,31 @@ bool obs_module_load(void) {
         blog(LOG_WARNING, "[obs-pro-replay] obs_frontend_add_dock_by_id returned false");
     }
 
+    // Register OBS Hotkeys and optional obs-websocket Vendor API
+    const size_t hk_count = g_plugin->hotkeys_vendor.register_hotkeys(&g_plugin->obs_hotkey_registrar);
+    const bool ws_vendor_ok = g_plugin->hotkeys_vendor.register_websocket_vendor(&g_plugin->obs_ws_bridge);
+
     obs_frontend_add_tools_menu_item(
         "OBS Pro Replay Settings...",
         [](void * /*private_data*/) { open_settings_dialog(); },
         nullptr);
 
+    obs_frontend_add_save_callback(on_frontend_save, nullptr);
     obs_frontend_add_event_callback(on_frontend_event, nullptr);
 
     blog(LOG_INFO,
-         "[obs-pro-replay] Plugin loaded (registered '%s', '%s', '%s' filter, '%s' output, Qt6 Dock & API Server)",
+         "[obs-pro-replay] Plugin loaded (registered '%s', '%s', '%s' filter, '%s' output, %zu hotkeys, obs-websocket vendor=%s, Qt6 Dock, API & OSC/HID)",
          obs_pro_replay::kReplayOutputADisplayName,
          obs_pro_replay::kReplayOutputBDisplayName,
          obs_pro_replay::kReplaySourceTapDisplayName,
-         obs_pro_replay::kReplayChunkOutputDisplayName);
+         obs_pro_replay::kReplayChunkOutputDisplayName,
+         hk_count,
+         ws_vendor_ok ? "ready" : "deferred/optional");
     return true;
 }
 
 void obs_module_unload(void) {
+    obs_frontend_remove_save_callback(on_frontend_save, nullptr);
     obs_frontend_remove_event_callback(on_frontend_event, nullptr);
     cleanup_frontend_ui();
     obs_pro_replay::set_replay_runtime_context({});

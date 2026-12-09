@@ -57,6 +57,8 @@ public:
     void set_lan_access_enabled(bool enabled);
     void set_pin_code(const QString &pin);
     void set_listen_port(uint16_t port);
+    void set_osc_enabled(bool enabled);
+    void set_osc_port(uint16_t port);
     void set_camera_sync_offset(uint32_t camera_id, int32_t offset_ms);
     void set_encoder_mode(EncoderProfileMode mode);
 
@@ -135,7 +137,7 @@ private:
     QCheckBox *bgm_replaces_check_ = nullptr;
     QDoubleSpinBox *fade_ms_spin_ = nullptr;
 
-    // Tab 4: Network & API
+    // Tab 4: Network & API + OSC/HID External Control
     QLineEdit *listen_ip_edit_ = nullptr;
     QSpinBox *port_spin_ = nullptr;
     QCheckBox *lan_access_check_ = nullptr;
@@ -143,6 +145,10 @@ private:
     QLineEdit *auth_token_edit_ = nullptr;
     QSpinBox *ws_tick_hz_spin_ = nullptr;
     QLabel *pin_hint_label_ = nullptr;
+    QCheckBox *osc_enabled_check_ = nullptr;
+    QSpinBox *osc_port_spin_ = nullptr;
+    QSpinBox *coalesce_interval_spin_ = nullptr;
+    QCheckBox *hid_shuttle_check_ = nullptr;
 
     QPushButton *apply_btn_ = nullptr;
     QPushButton *ok_btn_ = nullptr;
