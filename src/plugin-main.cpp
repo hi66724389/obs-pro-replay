@@ -1,5 +1,8 @@
+#include "automation/clip-exporter.hpp"
 #include "automation/stinger-director.hpp"
+#include "control/api-server.hpp"
 #include "core/master-clock.hpp"
+#include "core/plugin-settings.hpp"
 #include "core/replay-engine.hpp"
 #include "core/session-store.hpp"
 #include "ingest/chunk-writer.hpp"
@@ -10,14 +13,22 @@
 #include "playback/channel-player.hpp"
 #include "playback/lazy-decoder.hpp"
 #include "playback/replay-source.hpp"
+#include "ui/replay-dock.hpp"
+#include "ui/settings-dialog.hpp"
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 #include <util/base.h>
 #include <util/config-file.h>
 
+#include <QPointer>
+#include <QString>
+#include <QWidget>
+
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <memory>
 #include <string>
@@ -26,6 +37,8 @@ OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-pro-replay", "en-US")
 
 namespace {
+
+constexpr const char *kDockId = "obs_pro_replay_dock";
 
 struct TallyScanState {
     bool output_a_visible = false;
@@ -109,7 +122,64 @@ void trigger_obs_scene_and_transition(
     }
 }
 
+obs_pro_replay::SettingsDialogOptions collect_obs_dialog_options() {
+    obs_pro_replay::SettingsDialogOptions opts{};
+
+    struct SourceCollector {
+        QStringList *video = nullptr;
+        QStringList *audio = nullptr;
+    } collector{&opts.available_video_sources, &opts.available_audio_sources};
+
+    obs_enum_sources(
+        [](void *param, obs_source_t *src) -> bool {
+            auto *col = static_cast<SourceCollector *>(param);
+            if (col == nullptr || src == nullptr) {
+                return true;
+            }
+            const char *name = obs_source_get_name(src);
+            if (name == nullptr || name[0] == '\0') {
+                return true;
+            }
+            const uint32_t flags = obs_source_get_output_flags(src);
+            const QString qname = QString::fromUtf8(name);
+            if ((flags & OBS_SOURCE_VIDEO) != 0u) {
+                col->video->append(qname);
+            }
+            if ((flags & OBS_SOURCE_AUDIO) != 0u) {
+                col->audio->append(qname);
+            }
+            return true;
+        },
+        &collector);
+
+    obs_frontend_source_list scenes{};
+    obs_frontend_get_scenes(&scenes);
+    for (size_t i = 0; i < scenes.sources.num; ++i) {
+        if (obs_source_t *sc = scenes.sources.array[i]; sc != nullptr) {
+            if (const char *name = obs_source_get_name(sc); name != nullptr) {
+                opts.available_scenes.append(QString::fromUtf8(name));
+            }
+        }
+    }
+    obs_frontend_source_list_free(&scenes);
+
+    obs_frontend_source_list transitions{};
+    obs_frontend_get_transitions(&transitions);
+    for (size_t i = 0; i < transitions.sources.num; ++i) {
+        if (obs_source_t *tr = transitions.sources.array[i]; tr != nullptr) {
+            if (const char *name = obs_source_get_name(tr); name != nullptr) {
+                opts.available_transitions.append(QString::fromUtf8(name));
+            }
+        }
+    }
+    obs_frontend_source_list_free(&transitions);
+
+    return opts;
+}
+
 struct PluginState {
+    obs_pro_replay::PluginSettings settings = obs_pro_replay::PluginSettings::make_default();
+    std::filesystem::path settings_path;
     obs_pro_replay::MasterClock master_clock;
     obs_pro_replay::SessionStore session_store;
     obs_pro_replay::ReplayEngine engine;
@@ -120,6 +190,11 @@ struct PluginState {
     obs_pro_replay::DualChannelController dual_controller;
     obs_pro_replay::StingerDirector stinger_director;
     obs_pro_replay::AudioProcessor audio_processor;
+    obs_pro_replay::ClipExporter clip_exporter;
+    obs_pro_replay::ApiServer api_server;
+    QPointer<obs_pro_replay::ReplayDock> dock;
+    bool dock_registered = false;
+    bool had_unclean_shutdown = false;
     std::string active_session_id;
 
     PluginState()
@@ -131,6 +206,7 @@ struct PluginState {
         , player_a(obs_pro_replay::kReplayOutputADisplayName, &camera_indices[0], &master_clock, 1)
         , player_b(obs_pro_replay::kReplayOutputBDisplayName, &camera_indices[1], &master_clock, 2)
         , dual_controller(&player_a, &player_b, &decoder_manager)
+        , clip_exporter(&master_clock)
         , active_session_id(master_clock.session_id()) {
         engine.bind_default_cameras(obs_pro_replay::kDefaultCameraCount);
         engine.attach_master_clock(&master_clock);
@@ -213,9 +289,119 @@ struct PluginState {
                 }
             });
     }
+
+    obs_pro_replay::ApiTelemetrySnapshot collect_telemetry() const {
+        obs_pro_replay::ApiTelemetrySnapshot tele{};
+        std::filesystem::path probe_path = settings.storage.buffer_directory.empty()
+                                               ? std::filesystem::temp_directory_path()
+                                               : std::filesystem::path(settings.storage.buffer_directory);
+        std::error_code ec;
+        const auto sp = std::filesystem::space(probe_path, ec);
+        if (!ec && sp.capacity > 0) {
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            tele.disk_free_gb = static_cast<double>(sp.available) / kGiB;
+            tele.disk_total_gb = static_cast<double>(sp.capacity) / kGiB;
+            const double bytes_per_sec =
+                std::max(1.0, static_cast<double>(settings.storage.estimated_total_bitrate_mbps) * 125000.0);
+            tele.estimated_remaining_minutes = (static_cast<double>(sp.available) / bytes_per_sec) / 60.0;
+            if (tele.disk_free_gb < settings.storage.disk_reserve_threshold_gb) {
+                tele.buffer_warning = true;
+                tele.buffer_warning_message = std::format(
+                    "Free disk space ({:.1f} GB) below threshold ({:.1f} GB)",
+                    tele.disk_free_gb,
+                    settings.storage.disk_reserve_threshold_gb);
+            }
+        }
+
+        const double avg_frame_ms = static_cast<double>(obs_get_average_frame_time_ns()) / 1'000'000.0;
+        const double budget_ms = 1000.0 / std::max(1.0, master_clock.frame_rate().fps());
+        tele.gpu_load_percent = std::clamp((avg_frame_ms / budget_ms) * 100.0, 0.0, 100.0);
+
+        for (const auto &cam : engine.cameras()) {
+            obs_pro_replay::CameraDropTelemetry ct{};
+            ct.camera_id = cam.camera_id;
+            ct.health = cam.enabled ? obs_pro_replay::PacerHealth::Healthy : obs_pro_replay::PacerHealth::Idle;
+            tele.camera_telemetry.push_back(ct);
+        }
+        return tele;
+    }
+
+    obs_pro_replay::CrashRecoveryResult run_crash_recovery() {
+        auto res = session_store.recover_latest_dirty_session();
+        if (res.ok && !res.session.session_id.empty()) {
+            active_session_id = res.session.session_id;
+            engine.attach_session_store(&session_store, active_session_id);
+            auto ctx = api_server.context();
+            ctx.session_id = active_session_id;
+            api_server.set_context(std::move(ctx));
+            had_unclean_shutdown = false;
+            blog(LOG_INFO,
+                 "[obs-pro-replay] Recovered session '%s' (%zu events, %zu chunks)",
+                 res.session.session_id.c_str(),
+                 res.events.size(),
+                 res.chunks.size());
+        }
+        return res;
+    }
+
+    void apply_settings(const obs_pro_replay::PluginSettings &next, bool restart_api_server) {
+        settings = next;
+        for (const auto &cam : settings.cameras) {
+            engine.bind_camera(cam);
+        }
+        stinger_director.set_config(settings.stinger);
+        audio_processor.set_config(settings.audio);
+
+        if (!settings_path.empty()) {
+            std::string save_err;
+            if (!settings.save_to_file(settings_path, &save_err)) {
+                blog(LOG_WARNING, "[obs-pro-replay] Failed to save settings: %s", save_err.c_str());
+            }
+        }
+
+        if (restart_api_server) {
+            auto api_cfg = obs_pro_replay::ApiServerConfig::from_network_settings(settings.network);
+            if (api_cfg.static_root.isEmpty()) {
+                if (char *web_dir = obs_module_file("web-ui"); web_dir != nullptr) {
+                    api_cfg.static_root = QString::fromUtf8(web_dir);
+                    bfree(web_dir);
+                }
+            }
+            QString err;
+            if (api_server.start(api_cfg, &err)) {
+                blog(LOG_INFO,
+                     "[obs-pro-replay] Embedded API/Web server listening at %s (auth=%s)",
+                     api_server.base_url().toUtf8().constData(),
+                     api_cfg.requires_auth() ? "PIN" : "localhost");
+                if (dock) {
+                    dock->set_web_ui_url(api_server.base_url(), api_cfg.requires_auth());
+                }
+            } else {
+                blog(LOG_WARNING, "[obs-pro-replay] Failed to start API server: %s", err.toUtf8().constData());
+            }
+        }
+    }
 };
 
 std::unique_ptr<PluginState> g_plugin;
+
+void open_settings_dialog() {
+    if (!g_plugin) {
+        return;
+    }
+    auto *parent = static_cast<QWidget *>(obs_frontend_get_main_window());
+    const auto opts = collect_obs_dialog_options();
+    obs_pro_replay::SettingsDialog dlg(g_plugin->settings, opts, parent);
+    QObject::connect(
+        &dlg,
+        &obs_pro_replay::SettingsDialog::settingsApplied,
+        [&](const obs_pro_replay::PluginSettings &updated) {
+            if (g_plugin) {
+                g_plugin->apply_settings(updated, /*restart_api_server=*/true);
+            }
+        });
+    dlg.exec();
+}
 
 obs_pro_replay::ObsProfileSnapshot snapshot_from_obs_profile(config_t *profile_cfg) {
     obs_pro_replay::ObsProfileSnapshot snap{};
@@ -263,6 +449,20 @@ void refresh_program_tally() {
         tally.output_b_visible,
         scene_name ? std::string(scene_name) : std::string{});
     obs_source_release(program_src);
+
+    g_plugin->api_server.broadcast_tally_changed(g_plugin->engine.tally_state());
+}
+
+void cleanup_frontend_ui() {
+    if (!g_plugin) {
+        return;
+    }
+    if (g_plugin->dock_registered) {
+        obs_frontend_remove_dock(kDockId);
+        g_plugin->dock_registered = false;
+        g_plugin->dock.clear();
+    }
+    g_plugin->api_server.stop();
 }
 
 void on_frontend_event(enum obs_frontend_event event, void * /*private_data*/) {
@@ -290,6 +490,8 @@ void on_frontend_event(enum obs_frontend_event event, void * /*private_data*/) {
                event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED ||
                event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED) {
         refresh_program_tally();
+    } else if (event == OBS_FRONTEND_EVENT_EXIT) {
+        cleanup_frontend_ui();
     }
 }
 
@@ -300,18 +502,26 @@ const char *obs_module_name(void) {
 }
 
 const char *obs_module_description(void) {
-    return "Broadcast-grade multi-camera replay engine for OBS Studio (Phase 3 SQLite WAL, 20 Banks, Stinger & Audio Lock)";
+    return "Broadcast-grade multi-camera replay engine for OBS Studio (Phase 4 Qt6 Dock, Settings, Embedded HTTP/WS API & Web UI)";
 }
 
 bool obs_module_load(void) {
     g_plugin = std::make_unique<PluginState>();
 
+    // Load persisted plugin settings JSON
+    if (char *settings_file = obs_module_config_path("settings.json"); settings_file != nullptr) {
+        g_plugin->settings_path = std::filesystem::path(settings_file);
+        g_plugin->settings = obs_pro_replay::PluginSettings::load_from_file(g_plugin->settings_path);
+        bfree(settings_file);
+    }
+
     // Open persistent SQLite WAL session store in OBS module config directory when available.
     if (char *cfg_path = obs_module_config_path("sessions.sqlite3"); cfg_path != nullptr) {
         if (g_plugin->session_store.open(cfg_path)) {
-            if (g_plugin->session_store.has_unclean_shutdown()) {
+            g_plugin->had_unclean_shutdown = g_plugin->session_store.has_unclean_shutdown();
+            if (g_plugin->had_unclean_shutdown) {
                 blog(LOG_WARNING,
-                     "[obs-pro-replay] Detected unclean shutdown from previous session; crash recovery is available");
+                     "[obs-pro-replay] Detected unclean shutdown from previous session; one-click crash recovery is available");
             }
             g_plugin->session_store.begin_session(g_plugin->active_session_id, "OBS Live Session");
             g_plugin->engine.attach_session_store(&g_plugin->session_store, g_plugin->active_session_id);
@@ -340,13 +550,83 @@ bool obs_module_load(void) {
     runtime_ctx.audio_processor = &g_plugin->audio_processor;
     obs_pro_replay::set_replay_runtime_context(runtime_ctx);
 
+    // Wire embedded HTTP REST + WebSocket API server
+    obs_pro_replay::ApiServerContext api_ctx{};
+    api_ctx.clock = &g_plugin->master_clock;
+    api_ctx.engine = &g_plugin->engine;
+    api_ctx.session_store = &g_plugin->session_store;
+    api_ctx.dual_controller = &g_plugin->dual_controller;
+    api_ctx.player_a = &g_plugin->player_a;
+    api_ctx.player_b = &g_plugin->player_b;
+    api_ctx.stinger_director = &g_plugin->stinger_director;
+    api_ctx.audio_processor = &g_plugin->audio_processor;
+    api_ctx.clip_exporter = &g_plugin->clip_exporter;
+    for (size_t i = 0; i < obs_pro_replay::kMaxCameraCount; ++i) {
+        api_ctx.camera_indices[i] = &g_plugin->camera_indices[i];
+    }
+    api_ctx.session_id = g_plugin->active_session_id;
+    api_ctx.telemetry_provider = []() {
+        return g_plugin ? g_plugin->collect_telemetry() : obs_pro_replay::ApiTelemetrySnapshot{};
+    };
+    api_ctx.recovery_handler = []() {
+        return g_plugin ? g_plugin->run_crash_recovery() : obs_pro_replay::CrashRecoveryResult{};
+    };
+    g_plugin->api_server.set_context(std::move(api_ctx));
+    g_plugin->apply_settings(g_plugin->settings, /*restart_api_server=*/true);
+
+    // Register OBS sources/filters/outputs
     obs_pro_replay::register_replay_chunk_output();
     obs_pro_replay::register_replay_output_a_source();
     obs_pro_replay::register_replay_output_b_source();
     obs_pro_replay::register_replay_source_tap_filter();
+
+    // Register native Qt6 Dock widget via obs-frontend-api
+    auto *dock_widget = new obs_pro_replay::ReplayDock();
+    obs_pro_replay::ReplayDockContext dock_ctx{};
+    dock_ctx.clock = &g_plugin->master_clock;
+    dock_ctx.engine = &g_plugin->engine;
+    dock_ctx.session_store = &g_plugin->session_store;
+    dock_ctx.dual_controller = &g_plugin->dual_controller;
+    dock_ctx.player_a = &g_plugin->player_a;
+    dock_ctx.player_b = &g_plugin->player_b;
+    dock_ctx.stinger_director = &g_plugin->stinger_director;
+    dock_ctx.audio_processor = &g_plugin->audio_processor;
+    dock_ctx.api_server = &g_plugin->api_server;
+    dock_ctx.session_id = g_plugin->active_session_id;
+    dock_ctx.telemetry_provider = []() {
+        return g_plugin ? g_plugin->collect_telemetry() : obs_pro_replay::ApiTelemetrySnapshot{};
+    };
+    dock_ctx.recovery_handler = []() {
+        return g_plugin ? g_plugin->run_crash_recovery() : obs_pro_replay::CrashRecoveryResult{};
+    };
+    dock_widget->set_context(std::move(dock_ctx));
+    dock_widget->set_dirty_session_available(g_plugin->had_unclean_shutdown);
+    if (g_plugin->api_server.is_running()) {
+        dock_widget->set_web_ui_url(
+            g_plugin->api_server.base_url(), g_plugin->api_server.config().requires_auth());
+    }
+
+    QObject::connect(dock_widget, &obs_pro_replay::ReplayDock::openSettingsRequested, []() {
+        open_settings_dialog();
+    });
+
+    if (obs_frontend_add_dock_by_id(kDockId, "OBS Pro Replay", dock_widget)) {
+        g_plugin->dock = dock_widget;
+        g_plugin->dock_registered = true;
+    } else {
+        delete dock_widget;
+        blog(LOG_WARNING, "[obs-pro-replay] obs_frontend_add_dock_by_id returned false");
+    }
+
+    obs_frontend_add_tools_menu_item(
+        "OBS Pro Replay Settings...",
+        [](void * /*private_data*/) { open_settings_dialog(); },
+        nullptr);
+
     obs_frontend_add_event_callback(on_frontend_event, nullptr);
 
-    blog(LOG_INFO, "[obs-pro-replay] Plugin loaded (registered '%s', '%s', '%s' filter, and '%s' output)",
+    blog(LOG_INFO,
+         "[obs-pro-replay] Plugin loaded (registered '%s', '%s', '%s' filter, '%s' output, Qt6 Dock & API Server)",
          obs_pro_replay::kReplayOutputADisplayName,
          obs_pro_replay::kReplayOutputBDisplayName,
          obs_pro_replay::kReplaySourceTapDisplayName,
@@ -356,6 +636,7 @@ bool obs_module_load(void) {
 
 void obs_module_unload(void) {
     obs_frontend_remove_event_callback(on_frontend_event, nullptr);
+    cleanup_frontend_ui();
     obs_pro_replay::set_replay_runtime_context({});
     obs_pro_replay::set_source_tap_engine(nullptr);
     obs_pro_replay::set_source_tap_clock(nullptr);
