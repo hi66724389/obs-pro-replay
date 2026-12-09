@@ -33,6 +33,23 @@ enum class VideoCodec {
     Hevc
 };
 
+enum class AudioCodecMode {
+    Aac,
+    Pcm
+};
+
+struct AudioEncoderConfig {
+    AudioCodecMode codec = AudioCodecMode::Aac;
+    uint32_t bitrate_kbps = 192;
+    uint32_t sample_rate = 48000;
+    uint32_t channels = 2;
+    size_t mixer_idx = 0;
+
+    [[nodiscard]] const char *obs_encoder_id() const noexcept {
+        return codec == AudioCodecMode::Pcm ? "ffmpeg_pcm_s16le" : "ffmpeg_aac";
+    }
+};
+
 enum class RateControlMode {
     Cqp,
     Icq,

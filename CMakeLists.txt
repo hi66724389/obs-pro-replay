@@ -36,8 +36,12 @@ add_library(obs_pro_replay_core STATIC
     src/ingest/encoder-profile.cpp
     src/ingest/chunk-writer.hpp
     src/ingest/chunk-writer.cpp
+    src/playback/lazy-decoder.hpp
+    src/playback/lazy-decoder.cpp
     src/playback/channel-player.hpp
     src/playback/channel-player.cpp
+    src/automation/clip-exporter.hpp
+    src/automation/clip-exporter.cpp
 )
 
 target_include_directories(obs_pro_replay_core
@@ -64,6 +68,8 @@ add_library(obs-pro-replay MODULE
     src/plugin-main.cpp
     src/ingest/source-tap-obs.hpp
     src/ingest/source-tap-obs.cpp
+    src/ingest/obs-encoder-pipeline.hpp
+    src/ingest/obs-encoder-pipeline.cpp
     src/playback/replay-source.hpp
     src/playback/replay-source.cpp
 )
@@ -106,6 +112,7 @@ if(OBS_PRO_REPLAY_BUILD_TESTS)
         tests/test-encoder-profile.cpp
         tests/test-chunk-writer.cpp
         tests/test-channel-player.cpp
+        tests/test-clip-exporter.cpp
     )
 
     target_link_libraries(obs_pro_replay_tests

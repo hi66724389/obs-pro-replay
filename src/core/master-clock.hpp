@@ -9,6 +9,12 @@
 
 namespace obs_pro_replay {
 
+inline constexpr uint32_t kMinCameraCount = 1;
+inline constexpr uint32_t kMaxCameraCount = 8;
+inline constexpr uint32_t kDefaultCameraCount = 4;
+inline constexpr int32_t kMinSyncOffsetMs = -500;
+inline constexpr int32_t kMaxSyncOffsetMs = 500;
+
 struct FrameRate {
     uint32_t num = 60;
     uint32_t den = 1;
@@ -65,10 +71,11 @@ struct MasterClockConfig {
     FrameRate frame_rate = FrameRate::fps_60();
     TimecodeStartMode start_mode = TimecodeStartMode::ZeroStart;
     SmpteTimecode custom_start_tc{};
+    std::string session_id;
 };
 
 /// High-precision monotonic reference clock with SMPTE ST 12M NDF/DF timecode
-/// bidirectional conversion and CFR beat scheduling.
+/// bidirectional conversion, CFR beat scheduling, and multi-camera sync offset helpers.
 class MasterClock {
 public:
     using MonotonicNowFn = std::function<int64_t()>;
@@ -81,12 +88,18 @@ public:
 
     [[nodiscard]] int64_t now_ns() const;
     [[nodiscard]] int64_t anchor_ns() const noexcept { return anchor_ns_; }
+    [[nodiscard]] int64_t session_epoch_ms() const noexcept { return session_epoch_ms_; }
+    [[nodiscard]] const std::string &session_id() const noexcept { return session_id_; }
     [[nodiscard]] const MasterClockConfig &config() const noexcept { return config_; }
     [[nodiscard]] const FrameRate &frame_rate() const noexcept { return config_.frame_rate; }
     [[nodiscard]] int64_t start_frame_offset() const noexcept { return start_frame_offset_; }
 
     /// Re-anchor clock using current monotonic time (and wall clock if TimeOfDay).
     void reset(const MasterClockConfig &config);
+
+    /// Clamp camera sync offset into [-500 ms, +500 ms] and apply it to a Master PTS (ns).
+    [[nodiscard]] static int32_t clamp_sync_offset_ms(int32_t offset_ms) noexcept;
+    [[nodiscard]] static int64_t apply_sync_offset_ns(int64_t pts_ns, int32_t offset_ms) noexcept;
 
     /// Exact CFR frame duration in nanoseconds (rounded to nearest ns).
     [[nodiscard]] int64_t frame_duration_ns() const noexcept;
@@ -124,6 +137,8 @@ private:
     WallClockSecondsFn wall_clock_seconds_fn_;
     int64_t anchor_ns_ = 0;
     int64_t start_frame_offset_ = 0;
+    int64_t session_epoch_ms_ = 0;
+    std::string session_id_;
 };
 
 } // namespace obs_pro_replay

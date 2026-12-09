@@ -1,10 +1,14 @@
 #pragma once
 
+#include "core/master-clock.hpp"
+#include "ingest/source-tap.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -24,6 +28,20 @@ enum class EngineState {
 
 [[nodiscard]] const char *engine_state_name(EngineState state) noexcept;
 
+/// Per-camera multi-cam ingest binding (camera_id in [1..8]).
+struct CameraBindingConfig {
+    uint32_t camera_id = 1;
+    std::string camera_name = "CAM1";
+    std::string obs_source_name;
+    int32_t sync_offset_ms = 0;
+    bool enabled = true;
+    bool cfr_pacer_enabled = true;
+    NormalizedTargetFormat target_format = NormalizedTargetFormat::Nv12Limited;
+    uint32_t gpu_index = 0;
+    uint32_t override_width = 0;
+    uint32_t override_height = 0;
+};
+
 enum class CommandType {
     Arm,
     Disarm,
@@ -35,6 +53,10 @@ enum class CommandType {
     SetSpeed,
     Play,
     Pause,
+    SwitchAngle,
+    SetLinkedMode,
+    SetSyncOffset,
+    ExportClip,
     Custom
 };
 
@@ -50,6 +72,29 @@ struct SetSpeedPayload {
     double speed = 1.0;
 };
 
+struct SwitchAnglePayload {
+    /// 0 = Channel A, 1 = Channel B
+    uint32_t channel_index = 0;
+    /// Target camera angle in [1..8]
+    uint32_t camera_id = 1;
+};
+
+struct SetLinkedModePayload {
+    bool linked = false;
+};
+
+struct SetSyncOffsetPayload {
+    uint32_t camera_id = 1;
+    int32_t sync_offset_ms = 0;
+};
+
+struct ExportClipPayload {
+    std::string output_path;
+    std::string container = "mov";
+    int64_t in_pts_ns = 0;
+    int64_t out_pts_ns = 0;
+};
+
 struct CustomPayload {
     std::string action;
     std::string data;
@@ -60,6 +105,10 @@ using CommandPayload = std::variant<
     RollbackPayload,
     FrameStepPayload,
     SetSpeedPayload,
+    SwitchAnglePayload,
+    SetLinkedModePayload,
+    SetSyncOffsetPayload,
+    ExportClipPayload,
     CustomPayload>;
 
 struct CommandResult {
@@ -74,8 +123,8 @@ struct EngineCommand {
     uint64_t sequence_id = 0;
 };
 
-/// Lifecycle state machine (IDLE -> ARMED -> RECORDING -> DRAINING -> IDLE)
-/// and thread-safe Command Bus for obs-pro-replay.
+/// Lifecycle state machine (IDLE -> ARMED -> RECORDING -> DRAINING -> IDLE),
+/// 1-8 camera synchronous binding registry, and thread-safe Command Bus for obs-pro-replay.
 class ReplayEngine {
 public:
     using StateListener = std::function<void(EngineState previous, EngineState current)>;
@@ -91,10 +140,19 @@ public:
     [[nodiscard]] uint64_t processed_command_count() const noexcept;
     [[nodiscard]] size_t pending_command_count() const;
 
+    /// Multi-camera binding management (1..8 cameras, default 4..8).
+    bool bind_camera(CameraBindingConfig config);
+    bool unbind_camera(uint32_t camera_id);
+    size_t bind_default_cameras(uint32_t count = kDefaultCameraCount);
+    bool set_camera_sync_offset_ms(uint32_t camera_id, int32_t offset_ms);
+    [[nodiscard]] std::optional<CameraBindingConfig> get_camera(uint32_t camera_id) const;
+    [[nodiscard]] std::vector<CameraBindingConfig> cameras() const;
+    [[nodiscard]] size_t camera_count() const;
+
     /// Register a callback invoked after every valid state transition.
     void add_state_listener(StateListener listener);
 
-    /// Register an optional handler for playback/custom commands (Rollback, FrameStep, etc.).
+    /// Register an optional handler for playback/custom commands (Rollback, FrameStep, SwitchAngle, etc.).
     void set_command_handler(CommandHandler handler);
 
     /// Enqueue command asynchronously (fire-and-forget); returns assigned sequence id.
@@ -126,6 +184,7 @@ private:
 
     mutable std::mutex state_mutex_;
     EngineState state_ = EngineState::Idle;
+    std::map<uint32_t, CameraBindingConfig> cameras_;
     std::vector<StateListener> listeners_;
     CommandHandler command_handler_;
 

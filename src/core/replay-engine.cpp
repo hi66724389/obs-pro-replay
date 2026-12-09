@@ -1,5 +1,6 @@
 #include "core/replay-engine.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace obs_pro_replay {
@@ -36,6 +37,77 @@ uint64_t ReplayEngine::processed_command_count() const noexcept {
 size_t ReplayEngine::pending_command_count() const {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     return queue_.size();
+}
+
+bool ReplayEngine::bind_camera(CameraBindingConfig config) {
+    if (config.camera_id < kMinCameraCount || config.camera_id > kMaxCameraCount) {
+        return false;
+    }
+    config.sync_offset_ms = MasterClock::clamp_sync_offset_ms(config.sync_offset_ms);
+    if (config.camera_name.empty()) {
+        config.camera_name = std::format("CAM{}", config.camera_id);
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    cameras_[config.camera_id] = std::move(config);
+    return true;
+}
+
+bool ReplayEngine::unbind_camera(uint32_t camera_id) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return cameras_.erase(camera_id) > 0;
+}
+
+size_t ReplayEngine::bind_default_cameras(uint32_t count) {
+    const uint32_t clamped = std::clamp(count, kMinCameraCount, kMaxCameraCount);
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    cameras_.clear();
+    for (uint32_t id = 1; id <= clamped; ++id) {
+        CameraBindingConfig cfg{};
+        cfg.camera_id = id;
+        cfg.camera_name = std::format("CAM{}", id);
+        cfg.obs_source_name = cfg.camera_name;
+        cfg.sync_offset_ms = 0;
+        cfg.enabled = true;
+        cfg.cfr_pacer_enabled = true;
+        cfg.target_format = NormalizedTargetFormat::Nv12Limited;
+        cameras_[id] = std::move(cfg);
+    }
+    return cameras_.size();
+}
+
+bool ReplayEngine::set_camera_sync_offset_ms(uint32_t camera_id, int32_t offset_ms) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto it = cameras_.find(camera_id);
+    if (it == cameras_.end()) {
+        return false;
+    }
+    it->second.sync_offset_ms = MasterClock::clamp_sync_offset_ms(offset_ms);
+    return true;
+}
+
+std::optional<CameraBindingConfig> ReplayEngine::get_camera(uint32_t camera_id) const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto it = cameras_.find(camera_id);
+    if (it == cameras_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::vector<CameraBindingConfig> ReplayEngine::cameras() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::vector<CameraBindingConfig> out;
+    out.reserve(cameras_.size());
+    for (const auto &[id, cfg] : cameras_) {
+        (void)id;
+        out.push_back(cfg);
+    }
+    return out;
+}
+
+size_t ReplayEngine::camera_count() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return cameras_.size();
 }
 
 void ReplayEngine::add_state_listener(StateListener listener) {
@@ -208,11 +280,45 @@ CommandResult ReplayEngine::execute_command(const EngineCommand &cmd) {
         return try_transition(EngineState::Draining, "StopRecording");
     case CommandType::CompleteDrain:
         return try_transition(EngineState::Idle, "CompleteDrain");
+    case CommandType::SetSyncOffset: {
+        const auto *payload = std::get_if<SetSyncOffsetPayload>(&cmd.payload);
+        if (payload == nullptr) {
+            return CommandResult{
+                .ok = false,
+                .state = state(),
+                .message = "SetSyncOffset missing SetSyncOffsetPayload",
+            };
+        }
+        const bool updated = set_camera_sync_offset_ms(payload->camera_id, payload->sync_offset_ms);
+        CommandHandler handler_copy;
+        EngineState current = EngineState::Idle;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            handler_copy = command_handler_;
+            current = state_;
+        }
+        if (handler_copy) {
+            return handler_copy(cmd, current);
+        }
+        return CommandResult{
+            .ok = updated,
+            .state = current,
+            .message = updated
+                           ? std::format(
+                                 "SetSyncOffset CAM{} -> {} ms",
+                                 payload->camera_id,
+                                 MasterClock::clamp_sync_offset_ms(payload->sync_offset_ms))
+                           : std::format("Camera {} is not bound", payload->camera_id),
+        };
+    }
     case CommandType::Rollback:
     case CommandType::FrameStep:
     case CommandType::SetSpeed:
     case CommandType::Play:
     case CommandType::Pause:
+    case CommandType::SwitchAngle:
+    case CommandType::SetLinkedMode:
+    case CommandType::ExportClip:
     case CommandType::Custom: {
         CommandHandler handler_copy;
         EngineState current = EngineState::Idle;
