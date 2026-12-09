@@ -1,0 +1,11 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "obs-pro-replay",
+  "version-semver": "0.1.0",
+  "description": "Broadcast-grade multi-camera replay plugin for OBS Studio",
+  "builtin-baseline": "f986b05c3624773d2af153059733ef0e3c01c91b",
+  "dependencies": [
+    "gtest",
+    "nlohmann-json"
+  ]
+}

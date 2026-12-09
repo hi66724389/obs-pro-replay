@@ -1,0 +1,67 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-x64-relwithdebinfo",
+      "displayName": "Windows x64 (MSVC + Ninja + RelWithDebInfo)",
+      "description": "OBS Studio 33.0.1 ABI-compatible RelWithDebInfo build with vcpkg and Qt 6.11.1",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-x64-relwithdebinfo",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "environment": {
+        "VCPKG_ROOT": "C:/vcpkg"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "CMAKE_PREFIX_PATH": "C:/Qt/6.11.1/msvc2022_64",
+        "OBS_INSTALL_DIR": "C:/Program Files/obs-studio",
+        "OBS_PRO_REPLAY_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-x64-debug",
+      "displayName": "Windows x64 (MSVC + Ninja + Debug)",
+      "inherits": "windows-x64-relwithdebinfo",
+      "binaryDir": "${sourceDir}/build/windows-x64-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-x64-relwithdebinfo",
+      "configurePreset": "windows-x64-relwithdebinfo"
+    },
+    {
+      "name": "windows-x64-debug",
+      "configurePreset": "windows-x64-debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-x64-relwithdebinfo",
+      "configurePreset": "windows-x64-relwithdebinfo",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-x64-debug",
+      "configurePreset": "windows-x64-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
