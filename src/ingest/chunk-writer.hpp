@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/master-clock.hpp"
+#include "ingest/encoder-profile.hpp"
 
 #include <cstdint>
 #include <deque>
@@ -14,7 +15,24 @@
 
 namespace obs_pro_replay {
 
+enum class ChunkContainerFormat {
+    /// Raw elementary payload write (Phase 1 compatibility default).
+    Raw,
+    /// Real 188-byte MPEG-TS container with PAT/PMT + PES + 90kHz PTS + RAI keyframes.
+    MpegTs,
+    /// Real ISO BMFF Fragmented MP4 (ftyp + moov + per-packet moof/mdat).
+    FragmentedMp4
+};
+
+enum class PacketMediaType {
+    Video,
+    Audio
+};
+
+[[nodiscard]] const char *chunk_container_format_name(ChunkContainerFormat fmt) noexcept;
+
 struct FrameIndexEntry {
+    uint32_t camera_id = 1;
     uint64_t chunk_id = 0;
     uint64_t frame_seq = 0;
     uint64_t byte_offset = 0;
@@ -22,33 +40,46 @@ struct FrameIndexEntry {
     int64_t master_pts_ns = 0;
     SmpteTimecode timecode{};
     bool is_keyframe = false;
+    PacketMediaType media_type = PacketMediaType::Video;
 };
 
 struct ChunkMetadata {
+    uint32_t camera_id = 1;
     uint64_t chunk_id = 0;
     std::filesystem::path file_path;
+    std::filesystem::path index_file_path;
+    ChunkContainerFormat container = ChunkContainerFormat::Raw;
     int64_t start_pts_ns = 0;
     int64_t end_pts_ns = 0;
     uint64_t total_bytes = 0;
     uint64_t first_frame_seq = 0;
     uint64_t last_frame_seq = 0;
     uint32_t frame_count = 0;
+    uint32_t keyframe_count = 0;
 };
 
 struct EncodedPacket {
     int64_t master_pts_ns = 0;
+    int64_t dts_ns = 0;
     SmpteTimecode timecode{};
     bool is_keyframe = false;
+    PacketMediaType media_type = PacketMediaType::Video;
     std::span<const uint8_t> data{};
 };
 
-/// Thread-safe in-memory frame-level index mapping:
+/// Thread-safe in-memory & disk-persistable frame-level index mapping:
 ///   Byte Offset <-> Master PTS <-> SMPTE Timecode
 class ChunkIndex {
 public:
     void append_entry(const FrameIndexEntry &entry);
     void register_chunk(const ChunkMetadata &meta);
-    void update_chunk_tail(uint64_t chunk_id, int64_t end_pts_ns, uint64_t total_bytes, uint64_t last_frame_seq, uint32_t frame_count);
+    void update_chunk_tail(
+        uint64_t chunk_id,
+        int64_t end_pts_ns,
+        uint64_t total_bytes,
+        uint64_t last_frame_seq,
+        uint32_t frame_count,
+        uint32_t keyframe_count = 0);
 
     /// Remove a chunk and all of its FrameIndexEntry records (used on ring-buffer eviction).
     /// Returns the evicted ChunkMetadata if found.
@@ -87,8 +118,27 @@ public:
         uint64_t current_frame_seq,
         int64_t delta) const;
 
+    /// Return all entries overlapping [start_pts_ns, end_pts_ns].
+    [[nodiscard]] std::vector<FrameIndexEntry> entries_in_range(
+        int64_t start_pts_ns,
+        int64_t end_pts_ns) const;
+
+    /// Return all entries belonging to a specific chunk.
+    [[nodiscard]] std::vector<FrameIndexEntry> entries_for_chunk(uint64_t chunk_id) const;
+
+    /// Return all chunks overlapping [start_pts_ns, end_pts_ns].
+    [[nodiscard]] std::vector<ChunkMetadata> chunks_in_range(
+        int64_t start_pts_ns,
+        int64_t end_pts_ns) const;
+
     [[nodiscard]] std::optional<ChunkMetadata> get_chunk(uint64_t chunk_id) const;
     [[nodiscard]] std::vector<ChunkMetadata> chunks_snapshot() const;
+
+    /// Persist a chunk's frame/keyframe index (Byte Offset <-> Master PTS <-> SMPTE TC) to JSON on disk.
+    bool save_chunk_index_json(uint64_t chunk_id, const std::filesystem::path &path) const;
+
+    /// Load a persisted chunk index JSON file back into this ChunkIndex.
+    bool load_chunk_index_json(const std::filesystem::path &path);
 
 private:
     mutable std::shared_mutex mutex_;
@@ -97,15 +147,25 @@ private:
 };
 
 struct ChunkWriterConfig {
+    uint32_t camera_id = 1;
     std::filesystem::path output_directory;
     std::string chunk_prefix = "cam1_chunk_";
     std::string chunk_extension = ".ts";
+    ChunkContainerFormat container = ChunkContainerFormat::Raw;
+    VideoCodec video_codec = VideoCodec::H264;
+    AudioCodecMode audio_codec = AudioCodecMode::Aac;
+    uint32_t video_width = 1920;
+    uint32_t video_height = 1080;
+    uint32_t fps_num = 60;
+    uint32_t fps_den = 1;
     double chunk_duration_sec = 2.0;
     size_t max_ring_chunks = 60;
     bool write_to_disk = true;
+    bool persist_index = false;
 };
 
-/// Fixed-duration segmented chunk writer with ring-buffer eviction and frame-level ChunkIndex.
+/// Fixed-duration segmented chunk writer supporting Raw, MPEG-TS (.ts), and Fragmented MP4 (.fmp4)
+/// with ring-buffer eviction and frame-level Keyframe ChunkIndex persistence.
 class ChunkWriter {
 public:
     ChunkWriter(ChunkWriterConfig config, ChunkIndex *shared_index = nullptr);
@@ -118,11 +178,11 @@ public:
     [[nodiscard]] ChunkIndex &index() noexcept { return *index_; }
     [[nodiscard]] const ChunkIndex &index() const noexcept { return *index_; }
 
-    /// Append an encoded packet. Automatically opens/rotates fixed-duration chunks
-    /// and evicts oldest chunks beyond max_ring_chunks.
+    /// Append an encoded video or audio packet. Automatically opens/rotates fixed-duration chunks,
+    /// muxes container headers/packets when configured, and evicts oldest chunks beyond max_ring_chunks.
     FrameIndexEntry write_packet(const EncodedPacket &packet);
 
-    /// Flush & close current chunk file cleanly.
+    /// Flush & close current chunk file cleanly (and persist .idx.json if enabled).
     void flush();
 
     [[nodiscard]] uint64_t current_chunk_id() const noexcept { return current_chunk_id_; }
@@ -133,6 +193,12 @@ private:
     void close_current_file();
     void enforce_ring_bounds();
 
+    void write_raw_bytes(std::span<const uint8_t> bytes);
+    void write_mpegts_pat_pmt();
+    void write_mpegts_pes_packet(const EncodedPacket &packet);
+    void write_fmp4_init_segment();
+    void write_fmp4_media_fragment(const EncodedPacket &packet);
+
     ChunkWriterConfig config_;
     ChunkIndex owned_index_;
     ChunkIndex *index_ = nullptr;
@@ -142,7 +208,15 @@ private:
     int64_t current_chunk_start_pts_ns_ = 0;
     uint64_t current_chunk_bytes_ = 0;
     uint32_t current_chunk_frames_ = 0;
+    uint32_t current_chunk_keyframes_ = 0;
     bool has_open_chunk_ = false;
+    std::filesystem::path current_index_path_;
+
+    uint8_t ts_cc_pat_ = 0;
+    uint8_t ts_cc_pmt_ = 0;
+    uint8_t ts_cc_video_ = 0;
+    uint8_t ts_cc_audio_ = 0;
+    uint32_t fmp4_moof_seq_ = 0;
 
     uint64_t next_frame_seq_ = 1;
     uint64_t evicted_chunk_count_ = 0;

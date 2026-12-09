@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <vector>
 
 namespace obs_pro_replay {
@@ -102,6 +104,102 @@ TEST(ChunkWriterTest, FrameLevelIndexAndRingBufferBoundaryEviction) {
     ASSERT_TRUE(last.has_value());
     EXPECT_EQ(writer.index().step_frame(first->frame_seq, -5)->frame_seq, first->frame_seq);
     EXPECT_EQ(writer.index().step_frame(last->frame_seq, +5)->frame_seq, last->frame_seq);
+}
+
+TEST(ChunkWriterTest, RealMpegTsAndFragmentedMp4WithPersistedKeyframeIndex) {
+    TempDirGuard dir("chunk_real_containers");
+    constexpr int64_t kFrameDurNs = 20'000'000LL; // 50 fps
+
+    MasterClock clock(
+        MasterClockConfig{.frame_rate = FrameRate::fps_50(), .start_mode = TimecodeStartMode::ZeroStart},
+        []() { return 0LL; });
+
+    // 1. Real MPEG-TS chunk + persisted .idx.json
+    ChunkWriterConfig ts_cfg{};
+    ts_cfg.camera_id = 2;
+    ts_cfg.output_directory = dir.path();
+    ts_cfg.chunk_prefix = "cam2_ts_";
+    ts_cfg.chunk_extension = ".ts";
+    ts_cfg.container = ChunkContainerFormat::MpegTs;
+    ts_cfg.chunk_duration_sec = 1.0;
+    ts_cfg.max_ring_chunks = 4;
+    ts_cfg.write_to_disk = true;
+    ts_cfg.persist_index = true;
+
+    ChunkWriter ts_writer(ts_cfg);
+    const std::vector<uint8_t> nal_idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21};
+    const std::vector<uint8_t> nal_p = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x12, 0x34};
+    for (int i = 0; i < 15; ++i) {
+        const int64_t pts = i * kFrameDurNs;
+        const bool kf = (i % 5 == 0);
+        ts_writer.write_packet(EncodedPacket{
+            .master_pts_ns = pts,
+            .timecode = clock.pts_to_timecode(pts),
+            .is_keyframe = kf,
+            .media_type = PacketMediaType::Video,
+            .data = kf ? std::span<const uint8_t>(nal_idr) : std::span<const uint8_t>(nal_p),
+        });
+    }
+    ts_writer.flush();
+
+    const auto ts_path = dir.path() / "cam2_ts_000001.ts";
+    const auto idx_path = dir.path() / "cam2_ts_000001.ts.idx.json";
+    ASSERT_TRUE(std::filesystem::exists(ts_path));
+    ASSERT_TRUE(std::filesystem::exists(idx_path));
+
+    // Verify 188-byte alignment and 0x47 sync byte on every TS packet
+    const auto file_size = std::filesystem::file_size(ts_path);
+    EXPECT_GT(file_size, 0u);
+    EXPECT_EQ(file_size % 188u, 0u);
+
+    std::ifstream ts_in(ts_path, std::ios::binary);
+    std::vector<uint8_t> ts_bytes(file_size);
+    ts_in.read(reinterpret_cast<char *>(ts_bytes.data()), static_cast<std::streamsize>(file_size));
+    for (size_t off = 0; off < ts_bytes.size(); off += 188u) {
+        EXPECT_EQ(ts_bytes[off], 0x47u);
+    }
+
+    // Reload persisted .idx.json into a fresh ChunkIndex and verify Byte Offset <-> PTS <-> TC
+    ChunkIndex reloaded;
+    ASSERT_TRUE(reloaded.load_chunk_index_json(idx_path));
+    EXPECT_EQ(reloaded.total_frames(), 15u);
+    const auto kf10 = reloaded.find_preceding_keyframe(12 * kFrameDurNs);
+    ASSERT_TRUE(kf10.has_value());
+    EXPECT_TRUE(kf10->is_keyframe);
+    EXPECT_EQ(kf10->master_pts_ns, 10 * kFrameDurNs);
+    EXPECT_EQ(kf10->timecode.to_string(), "00:00:00:10");
+    EXPECT_EQ(kf10->byte_offset % 188u, 0u);
+
+    // 2. Real Fragmented MP4 chunk (.fmp4)
+    ChunkWriterConfig mp4_cfg{};
+    mp4_cfg.camera_id = 3;
+    mp4_cfg.output_directory = dir.path();
+    mp4_cfg.chunk_prefix = "cam3_frag_";
+    mp4_cfg.chunk_extension = ".fmp4";
+    mp4_cfg.container = ChunkContainerFormat::FragmentedMp4;
+    mp4_cfg.chunk_duration_sec = 2.0;
+    mp4_cfg.max_ring_chunks = 4;
+    mp4_cfg.write_to_disk = true;
+    mp4_cfg.persist_index = true;
+
+    ChunkWriter mp4_writer(mp4_cfg);
+    mp4_writer.write_packet(EncodedPacket{
+        .master_pts_ns = 0,
+        .timecode = clock.pts_to_timecode(0),
+        .is_keyframe = true,
+        .media_type = PacketMediaType::Video,
+        .data = nal_idr,
+    });
+    mp4_writer.flush();
+
+    const auto mp4_path = dir.path() / "cam3_frag_000001.fmp4";
+    ASSERT_TRUE(std::filesystem::exists(mp4_path));
+    std::ifstream mp4_in(mp4_path, std::ios::binary);
+    std::string mp4_buf((std::istreambuf_iterator<char>(mp4_in)), std::istreambuf_iterator<char>());
+    EXPECT_NE(mp4_buf.find("ftyp"), std::string::npos);
+    EXPECT_NE(mp4_buf.find("moov"), std::string::npos);
+    EXPECT_NE(mp4_buf.find("moof"), std::string::npos);
+    EXPECT_NE(mp4_buf.find("mdat"), std::string::npos);
 }
 
 } // namespace

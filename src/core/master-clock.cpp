@@ -1,5 +1,6 @@
 #include "core/master-clock.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -126,6 +127,12 @@ void MasterClock::reset(const MasterClockConfig &config) {
     }
     config_ = config;
     anchor_ns_ = monotonic_now_fn_();
+    session_epoch_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    session_id_ = config_.session_id.empty()
+                      ? std::format("replay-session-{}", session_epoch_ms_)
+                      : config_.session_id;
 
     switch (config_.start_mode) {
     case TimecodeStartMode::ZeroStart:
@@ -155,6 +162,15 @@ void MasterClock::reset(const MasterClockConfig &config) {
 
 int64_t MasterClock::now_ns() const {
     return monotonic_now_fn_();
+}
+
+int32_t MasterClock::clamp_sync_offset_ms(int32_t offset_ms) noexcept {
+    return std::clamp(offset_ms, kMinSyncOffsetMs, kMaxSyncOffsetMs);
+}
+
+int64_t MasterClock::apply_sync_offset_ns(int64_t pts_ns, int32_t offset_ms) noexcept {
+    const int64_t clamped_ms = static_cast<int64_t>(clamp_sync_offset_ms(offset_ms));
+    return pts_ns + clamped_ms * 1'000'000LL;
 }
 
 int64_t MasterClock::frame_duration_ns() const noexcept {
