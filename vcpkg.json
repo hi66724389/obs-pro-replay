@@ -6,6 +6,7 @@
   "builtin-baseline": "f986b05c3624773d2af153059733ef0e3c01c91b",
   "dependencies": [
     "gtest",
-    "nlohmann-json"
+    "nlohmann-json",
+    "sqlite3"
   ]
 }

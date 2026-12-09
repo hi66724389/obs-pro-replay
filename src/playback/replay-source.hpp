@@ -1,8 +1,11 @@
 #pragma once
 
+#include "automation/stinger-director.hpp"
 #include "core/master-clock.hpp"
 #include "core/replay-engine.hpp"
+#include "core/session-store.hpp"
 #include "ingest/chunk-writer.hpp"
+#include "playback/audio-processor.hpp"
 #include "playback/channel-player.hpp"
 #include "playback/lazy-decoder.hpp"
 
@@ -28,6 +31,9 @@ struct ReplayRuntimeContext {
     ChannelPlayer *player_b = nullptr;
     DualChannelController *dual_controller = nullptr;
     LazyDecoderManager *decoder_manager = nullptr;
+    SessionStore *session_store = nullptr;
+    StingerDirector *stinger_director = nullptr;
+    AudioProcessor *audio_processor = nullptr;
 };
 
 void set_replay_runtime_context(ReplayRuntimeContext ctx);

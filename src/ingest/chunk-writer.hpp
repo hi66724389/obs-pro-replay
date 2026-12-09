@@ -15,6 +15,8 @@
 
 namespace obs_pro_replay {
 
+class SessionStore;
+
 enum class ChunkContainerFormat {
     /// Raw elementary payload write (Phase 1 compatibility default).
     Raw,
@@ -56,6 +58,8 @@ struct ChunkMetadata {
     uint64_t last_frame_seq = 0;
     uint32_t frame_count = 0;
     uint32_t keyframe_count = 0;
+    uint32_t ref_count = 0;
+    bool pinned = false;
 };
 
 struct EncodedPacket {
@@ -84,6 +88,19 @@ public:
     /// Remove a chunk and all of its FrameIndexEntry records (used on ring-buffer eviction).
     /// Returns the evicted ChunkMetadata if found.
     std::optional<ChunkMetadata> evict_oldest_chunk();
+
+    /// Remove the oldest unpinned chunk (ref_count == 0 && !pinned), skipping exclude_chunk_id.
+    /// Pinned chunks are immune to ring-buffer eviction until their ref_count returns to 0.
+    std::optional<ChunkMetadata> evict_oldest_unpinned_chunk(uint64_t exclude_chunk_id = 0);
+
+    /// Pinned chunk reference counting helpers.
+    bool set_chunk_ref_count(uint64_t chunk_id, uint32_t ref_count);
+    bool pin_chunk(uint64_t chunk_id);
+    bool unpin_chunk(uint64_t chunk_id);
+    [[nodiscard]] bool is_chunk_pinned(uint64_t chunk_id) const;
+    [[nodiscard]] uint32_t chunk_ref_count(uint64_t chunk_id) const;
+    [[nodiscard]] size_t pinned_chunk_count() const;
+    [[nodiscard]] size_t unpinned_chunk_count() const;
 
     void clear();
 
@@ -185,13 +202,20 @@ public:
     /// Flush & close current chunk file cleanly (and persist .idx.json if enabled).
     void flush();
 
+    /// Attach a SessionStore for SQLite WAL chunk persistence and pinned chunk ref-count protection.
+    void attach_session_store(SessionStore *store, std::string session_id);
+
+    /// Re-run ring-buffer eviction (e.g. after an Event is deleted or unpinned, freeing ref_count == 0 chunks).
+    size_t reclaim_unpinned_chunks();
+
     [[nodiscard]] uint64_t current_chunk_id() const noexcept { return current_chunk_id_; }
     [[nodiscard]] uint64_t evicted_chunk_count() const noexcept { return evicted_chunk_count_; }
 
 private:
     void open_new_chunk(int64_t start_pts_ns);
     void close_current_file();
-    void enforce_ring_bounds();
+    size_t enforce_ring_bounds();
+    void sync_chunk_to_store(uint64_t chunk_id);
 
     void write_raw_bytes(std::span<const uint8_t> bytes);
     void write_mpegts_pat_pmt();
@@ -220,6 +244,9 @@ private:
 
     uint64_t next_frame_seq_ = 1;
     uint64_t evicted_chunk_count_ = 0;
+
+    SessionStore *session_store_ = nullptr;
+    std::string session_id_;
 };
 
 } // namespace obs_pro_replay
